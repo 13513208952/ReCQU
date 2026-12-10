@@ -14,6 +14,7 @@ import io.github.cqusurvive.app.domain.GradeSnapshot
 import io.github.cqusurvive.app.domain.StudentProfile
 import io.github.cqusurvive.app.domain.TimetableRepository
 import io.github.cqusurvive.app.domain.TimetableSnapshot
+import io.github.cqusurvive.app.refreshDiagnostic
 import io.github.cqusurvive.app.widget.TimetableWidgetUpdater
 import java.time.LocalDate
 import kotlinx.coroutines.Job
@@ -33,7 +34,6 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
     private val timetableCache = FileTimetableCache(application)
     private val gradeCache = FileGradeCache(application)
     private val timetableSettings = TimetableSettings(application)
-    private var repository: CampusRepository? = null
     private var loadJob: Job? = null
     private var refreshGeneration = 0L
     private val _state = MutableStateFlow<CampusUiState>(CampusUiState.Loading)
@@ -58,15 +58,6 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun refresh() {
-        repository?.let(::refreshFrom)
-    }
-
-    fun connect(repository: CampusRepository) {
-        this.repository = repository
-        refreshFrom(repository)
-    }
-
     fun setFirstDay(date: LocalDate) {
         val current = (_state.value as? CampusUiState.Ready)?.snapshot ?: return
         if (current.isDemo) return
@@ -81,7 +72,6 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun useDemoData() {
-        repository = null
         refreshGeneration++
         _refreshing.value = false
         loadJob?.cancel()
@@ -93,10 +83,11 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun refreshFrom(repository: CampusRepository) {
+    internal fun refresh(repository: CampusRepository, onTimetableFailure: () -> Unit): Job {
         val generation = ++refreshGeneration
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
+            refreshDiagnostic { "refresh_start generation=$generation" }
             _refreshing.value = true
             try {
                 val previous = (_state.value as? CampusUiState.Ready)?.snapshot
@@ -123,28 +114,33 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
                     ) { "空课表不会覆盖同学期的已有记录" }
                     fresh
                 }.getOrElse {
-                        val cached = timetableCache.read()
-                        _state.value = when {
-                            cached != null -> {
-                                val currentTerm = timetableSettings.applyFirstDay(cached.term)
-                                CampusUiState.Ready(
-                                    cached.copy(term = currentTerm, isStale = true)
-                                        .toCampusSnapshot(previous)
-                                        .withCachedGrades(gradeCache.read()),
-                                )
-                            }
-                            previous != null -> CampusUiState.Ready(previous.copy(isStale = !previous.isDemo))
-                            else -> CampusUiState.Failed("课表刷新失败，请检查网络或重新登录")
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    refreshDiagnostic { "timetable_failed error=${it.javaClass.simpleName}" }
+                    val cached = timetableCache.read()
+                    refreshDiagnostic { "timetable_fallback cached=${cached != null}" }
+                    _state.value = when {
+                        cached != null -> {
+                            val currentTerm = timetableSettings.applyFirstDay(cached.term)
+                            CampusUiState.Ready(
+                                cached.copy(term = currentTerm, isStale = true)
+                                    .toCampusSnapshot(previous)
+                                    .withCachedGrades(gradeCache.read()),
+                            )
                         }
-                        refreshGrades(repository)
-                        return@launch
+                        previous != null -> CampusUiState.Ready(previous.copy(isStale = !previous.isDemo))
+                        else -> CampusUiState.Failed("课表刷新失败，请检查网络或重新登录")
                     }
+                    refreshGrades(repository)
+                    if (generation == refreshGeneration) onTimetableFailure()
+                    return@launch
+                }
                     .let { fresh ->
                         val term = timetableSettings.applyFirstDay(fresh.term)
                         fresh.copy(term = term, isStale = false)
                     }
 
                 timetableCache.write(timetable)
+                refreshDiagnostic { "timetable_cache_written" }
                 TimetableWidgetUpdater.updateAll(getApplication())
                 val scheduleFirst = timetable.toCampusSnapshot(previous)
                     .withCachedGrades(gradeCache.read())
@@ -173,10 +169,15 @@ class CampusViewModel(application: Application) : AndroidViewModel(application) 
                             ),
                         )
                     }
+            } catch (error: Exception) {
+                refreshDiagnostic { "refresh_aborted error=${error.javaClass.simpleName}" }
+                throw error
             } finally {
+                refreshDiagnostic { "refresh_end generation=$generation" }
                 if (generation == refreshGeneration) _refreshing.value = false
             }
         }
+        return checkNotNull(loadJob)
     }
 
     private suspend fun refreshGrades(repository: CampusRepository) {

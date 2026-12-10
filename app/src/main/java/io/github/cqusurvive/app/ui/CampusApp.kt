@@ -1,9 +1,5 @@
 package io.github.cqusurvive.app.ui
 
-import android.app.Activity
-import android.content.Intent
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,7 +30,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -48,14 +43,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cqusurvive.app.MainActivity
-import io.github.cqusurvive.app.OfficialLoginActivity
 import io.github.cqusurvive.app.data.local.AppLaunchDestination
 import io.github.cqusurvive.app.data.local.AppLaunchSettings
-import io.github.cqusurvive.app.data.official.CquWebClient
-import io.github.cqusurvive.app.data.official.OfficialCampusRepository
-import io.github.cqusurvive.app.data.official.WebAuthState
 import io.github.cqusurvive.app.domain.CampusSnapshot
 import io.github.cqusurvive.app.widget.TimetableWidgetPinning
 import java.time.DayOfWeek
@@ -79,8 +69,11 @@ private val destinations = listOf(
 
 @Composable
 fun CampusApp(
-    viewModel: CampusViewModel = viewModel(),
+    viewModel: CampusViewModel,
     requestedDestination: Int = MainActivity.HOME_DESTINATION,
+    onRefresh: () -> Unit,
+    onConnect: () -> Unit,
+    onUseDemo: () -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.refreshing.collectAsStateWithLifecycle()
@@ -89,32 +82,11 @@ fun CampusApp(
     var appLaunchDestination by remember(appLaunchSettings) {
         mutableStateOf(appLaunchSettings.destination())
     }
-    val webClient = remember { CquWebClient(context) }
-    val authState by webClient.authState.collectAsStateWithLifecycle()
     var selected by rememberSaveable {
         mutableIntStateOf(requestedDestination.coerceIn(0, destinations.lastIndex))
     }
-    var sessionConnected by rememberSaveable { mutableStateOf(false) }
-    val loginLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            sessionConnected = false
-            webClient.startLogin()
-        }
-    }
-
-    DisposableEffect(webClient) { onDispose { webClient.destroy() } }
-    LaunchedEffect(webClient) { webClient.startLogin() }
     LaunchedEffect(requestedDestination) {
         selected = requestedDestination.coerceIn(0, destinations.lastIndex)
-    }
-    LaunchedEffect(authState) {
-        if (authState is WebAuthState.Authenticated && !sessionConnected) {
-            sessionConnected = true
-            viewModel.connect(OfficialCampusRepository(webClient))
-            selected = requestedDestination.coerceIn(0, destinations.lastIndex)
-        }
     }
 
     Scaffold(
@@ -135,14 +107,7 @@ fun CampusApp(
             AppHeader(
                 title = destinations[selected].label,
                 refreshing = isRefreshing,
-                onRefresh = {
-                    if (authState is WebAuthState.Authenticated) {
-                        sessionConnected = true
-                        viewModel.connect(OfficialCampusRepository(webClient))
-                    } else {
-                        loginLauncher.launch(Intent(context, OfficialLoginActivity::class.java))
-                    }
-                },
+                onRefresh = onRefresh,
             )
             if ((state as? CampusUiState.Ready)?.refreshing == true) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -153,7 +118,7 @@ fun CampusApp(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(value.message, color = MaterialTheme.colorScheme.error)
                         Spacer(Modifier.height(12.dp))
-                        Button(onClick = viewModel::refresh) { Text("重试") }
+                        Button(onClick = onRefresh) { Text("重试") }
                     }
                 }
                 is CampusUiState.Ready -> when (selected) {
@@ -162,14 +127,8 @@ fun CampusApp(
                     2 -> GradesScreen(value.snapshot)
                     else -> MoreScreen(
                         data = value.snapshot,
-                        onConnect = {
-                            loginLauncher.launch(Intent(context, OfficialLoginActivity::class.java))
-                        },
-                        onUseDemo = {
-                            sessionConnected = false
-                            webClient.logout()
-                            viewModel.useDemoData()
-                        },
+                        onConnect = onConnect,
+                        onUseDemo = onUseDemo,
                         onFirstDayChange = viewModel::setFirstDay,
                         appLaunchDestination = appLaunchDestination,
                         onAppLaunchDestinationChange = { destination ->

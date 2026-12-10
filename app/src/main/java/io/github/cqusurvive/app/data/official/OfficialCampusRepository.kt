@@ -6,6 +6,7 @@ import io.github.cqusurvive.app.domain.GradeRepository
 import io.github.cqusurvive.app.domain.GradeSnapshot
 import io.github.cqusurvive.app.domain.TimetableRepository
 import io.github.cqusurvive.app.domain.TimetableSnapshot
+import io.github.cqusurvive.app.refreshDiagnostic
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import javax.crypto.Cipher
@@ -27,9 +28,11 @@ class OfficialCampusRepository(
     override suspend fun loadTimetable(): TimetableSnapshot {
         val userRaw = client.fetch("/authserver/simple-user").requireSuccess()
         val user = CquResponseParser.user(userRaw)
+        refreshDiagnostic { "timetable_user_parsed" }
         val termRaw = client.fetch("/api/resourceapi/session/cur-active-session").requireSuccess()
         val weekRaw = client.fetch("/api/timetable/time/cur-week").requireSuccess()
         val term = CquResponseParser.term(termRaw, CquResponseParser.currentWeek(weekRaw))
+        refreshDiagnostic { "timetable_term_parsed" }
         val sessionId = URLEncoder.encode(term.id, StandardCharsets.UTF_8.toString())
         var meetingsRaw = client.fetch(
             path = "/api/timetable/class/timetable/student/my-table-detail?sessionId=$sessionId",
@@ -38,6 +41,7 @@ class OfficialCampusRepository(
         ).requireSuccess()
         var sourceCount = CquResponseParser.timetableItemCount(meetingsRaw)
             ?: error("课表响应缺少课程列表")
+        refreshDiagnostic { "timetable_list_present empty=${sourceCount == 0}" }
         if (sourceCount == 0) {
             val enrollmentRaw = client.fetch("/api/enrollment/timetable/student").requireSuccess()
             val enrollmentCount = CquResponseParser.timetableItemCount(enrollmentRaw)
@@ -47,6 +51,7 @@ class OfficialCampusRepository(
             }
         }
         val meetings = CquResponseParser.meetings(meetingsRaw)
+        refreshDiagnostic { "timetable_parse_complete matches=${meetings.size == sourceCount}" }
         check(meetings.size == sourceCount) { "课表数据不完整，已保留上次记录" }
 
         return TimetableSnapshot(

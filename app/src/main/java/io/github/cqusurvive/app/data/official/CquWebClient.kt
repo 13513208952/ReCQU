@@ -3,9 +3,6 @@ package io.github.cqusurvive.app.data.official
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
@@ -20,6 +17,9 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,11 +29,12 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import io.github.cqusurvive.app.BuildConfig
+import io.github.cqusurvive.app.refreshDiagnostic
 import kotlin.coroutines.resume
 
 sealed interface WebAuthState {
     data object Idle : WebAuthState
+    data object SignInRequired : WebAuthState
     data object Loading : WebAuthState
     data object Authenticated : WebAuthState
     data class Failed(val message: String) : WebAuthState
@@ -45,21 +46,19 @@ data class WebResponse(val status: Int, val body: String)
  * Runs official-service requests inside the school's authenticated WebView origin.
  * Passwords, MFA codes, cookies, and OAuth tokens are never extracted into Kotlin.
  */
-class CquWebClient(private val context: android.content.Context) {
+class CquWebClient(private val context: android.content.Context, private val scope: CoroutineScope) {
     private val allowedHosts = setOf("my.cqu.edu.cn", "sso.cqu.edu.cn")
     private val _authState = MutableStateFlow<WebAuthState>(WebAuthState.Idle)
     val authState: StateFlow<WebAuthState> = _authState.asStateFlow()
 
     private companion object {
-        // WebView proxy overrides are process-wide. Sharing one loopback proxy lets the
-        // dedicated login Activity hand its WebView session back to the main Activity
-        // without racing another client's clearProxyOverride call.
+        // WebView proxy overrides are process-wide, including across Activity recreation.
         val scopedProxy by lazy { ScopedConnectProxy() }
         @Volatile var proxyConfigured = false
     }
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var authProbe: Runnable? = null
+    private var authProbe: Job? = null
+    private var navigation = 0L
+    private var destroyed = false
 
     @SuppressLint("SetJavaScriptEnabled")
     val webView = WebView(context).apply {
@@ -89,14 +88,17 @@ class CquWebClient(private val context: android.content.Context) {
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 cancelAuthProbe()
+                navigation++
                 _authState.value = WebAuthState.Loading
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 val uri = url?.let(Uri::parse)
                 debugLog("page", uri, 0)
-                if (uri?.host == "my.cqu.edu.cn" && uri.path?.startsWith("/workspace") == true) {
-                    startAuthProbe()
+                if (url != view.url) return
+                when {
+                    uri?.host == "sso.cqu.edu.cn" -> _authState.value = WebAuthState.SignInRequired
+                    isWorkspace(uri) -> startAuthProbe()
                 }
             }
 
@@ -113,8 +115,10 @@ class CquWebClient(private val context: android.content.Context) {
                 request: WebResourceRequest,
                 error: WebResourceError,
             ) {
-                if (BuildConfig.DEBUG) {
-                    Log.w("ReCQU.Web", "network host=${request.url.host} path=${request.url.path} code=${error.errorCode}")
+                if (request.isForMainFrame) {
+                    debugLog("navigation_error", request.url, error.errorCode)
+                    cancelAuthProbe()
+                    _authState.value = WebAuthState.Failed("无法加载官方教务")
                 }
             }
 
@@ -126,52 +130,86 @@ class CquWebClient(private val context: android.content.Context) {
     }
 
     private fun debugLog(event: String, uri: Uri?, status: Int) {
-        if (BuildConfig.DEBUG && uri != null) {
-            Log.d("ReCQU.Web", "$event host=${uri.host} path=${uri.path} status=$status")
+        refreshDiagnostic {
+            val host = uri?.host?.takeIf { it in allowedHosts } ?: "other"
+            val workspace = host == "my.cqu.edu.cn" && uri?.path?.startsWith("/workspace") == true
+            "web=${System.identityHashCode(this)} $event host=$host workspace=$workspace code=$status"
         }
     }
 
     private fun startAuthProbe() {
         cancelAuthProbe()
-        val probe = object : Runnable {
-            private var attempts = 0
-
-            override fun run() {
-                val current = webView.url?.let(Uri::parse)
-                if (current?.host != "my.cqu.edu.cn" || current.path?.startsWith("/workspace") != true) return
-
-                val nextProbe = this
-                webView.evaluateJavascript(
-                    "Boolean(localStorage.getItem('cqu_edu_ACCESS_TOKEN'))",
-                ) { value ->
-                    if (authProbe !== nextProbe) return@evaluateJavascript
-                    if (value == "true") {
-                        authProbe = null
-                        _authState.value = WebAuthState.Authenticated
-                    } else if (++attempts < 240) {
-                        mainHandler.postDelayed(nextProbe, 250)
-                    }
+        diagnostic("probe_start")
+        authProbe = scope.launch {
+            repeat(120) {
+                if (!isWorkspace(webView.url?.let(Uri::parse))) return@launch
+                val route = evaluate("""
+                    (() => {
+                      const page = document.getElementById('app')?.__vue__;
+                      return typeof page?.${'$'}u?.interceptor === 'function'
+                        ? page.${'$'}route?.name?.toLowerCase() : null;
+                    })()
+                """.trimIndent())
+                if (route == "not-login") {
+                    _authState.value = WebAuthState.SignInRequired
+                    return@launch
                 }
+                if (route != null && route !in setOf("login", "cas", "tokenindex")) {
+                    val result = runCatching { fetch("/authserver/simple-user") }
+                    result.exceptionOrNull()?.let {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                    }
+                    val response = result.getOrNull()
+                    val verified = response?.status == 200 && runCatching {
+                        CquResponseParser.user(response.body).code.isNotBlank()
+                    }.getOrDefault(false)
+                    diagnostic("session_check status=${response?.status ?: 0} verified=$verified")
+                    _authState.value = when {
+                        verified -> WebAuthState.Authenticated
+                        response?.status == 401 -> WebAuthState.SignInRequired
+                        else -> WebAuthState.Failed("无法确认官方会话")
+                    }
+                    return@launch
+                }
+                delay(250)
             }
+            _authState.value = WebAuthState.Failed("官方页面尚未就绪")
         }
-        authProbe = probe
-        mainHandler.post(probe)
     }
 
     private fun cancelAuthProbe() {
-        authProbe?.let(mainHandler::removeCallbacks)
+        authProbe?.cancel()
         authProbe = null
     }
 
-    fun startLogin() {
+    private fun diagnostic(event: String) {
+        refreshDiagnostic { "web=${System.identityHashCode(this)} $event" }
+    }
+
+    private fun isWorkspace(uri: Uri?): Boolean =
+        uri?.scheme == "https" && uri.host == "my.cqu.edu.cn" &&
+            uri.path?.startsWith("/workspace/") == true
+
+    fun restorablePath(): String? =
+        webView.url?.let(Uri::parse)?.takeIf(::isWorkspace)?.path
+            ?.takeIf { it == "/workspace/home" || it == "/workspace/curriculum" }
+
+    fun startLogin(restoredPath: String? = null) {
+        diagnostic("login_start")
         _authState.value = WebAuthState.Loading
+        val target = if (restoredPath == "/workspace/curriculum") {
+            "https://my.cqu.edu.cn/workspace/curriculum"
+        } else {
+            "https://my.cqu.edu.cn/workspace/home"
+        }
         if (proxyConfigured) {
-            webView.loadUrl("https://my.cqu.edu.cn/workspace/home")
+            webView.loadUrl(target)
             return
         }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ||
             !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS)
         ) {
+            diagnostic("proxy_unsupported")
             _authState.value = WebAuthState.Failed("当前系统 WebView 不支持应用内校园域名解析")
             return
         }
@@ -186,49 +224,58 @@ class CquWebClient(private val context: android.content.Context) {
             ContextCompat.getMainExecutor(context),
         ) {
             proxyConfigured = true
-            webView.loadUrl("https://my.cqu.edu.cn/workspace/home")
+            if (!destroyed) webView.loadUrl(target)
         }
     }
 
     suspend fun fetch(path: String, method: String = "GET", jsonBody: String? = null): WebResponse {
-        require(path.startsWith('/')) { "Only same-origin paths are allowed" }
+        require(path.startsWith('/') && !path.startsWith("//") && '\\' !in path)
         require(method in setOf("GET", "POST")) { "Unsupported method" }
-        check(authState.value is WebAuthState.Authenticated) { "Not authenticated" }
+        refreshDiagnostic {
+            "api_start web=${System.identityHashCode(this)} method=$method endpoint=${path.substringBefore('?')} authenticated=${authState.value is WebAuthState.Authenticated}"
+        }
+        check(isWorkspace(webView.url?.let(Uri::parse))) { "Official workspace is not open" }
+        val startNavigation = navigation
 
         val requestId = "native_${UUID.randomUUID().toString().replace("-", "")}"
-        val bodyStatement = jsonBody?.let {
-            "options.headers['Content-Type']='application/json';options.body=${JSONObject.quote(it)};"
-        }.orEmpty()
+        val postData = jsonBody?.let { "JSON.parse(${JSONObject.quote(it)})" } ?: "undefined"
         val script = """
             (() => {
-              window.__cquNativeResponses = window.__cquNativeResponses || {};
-              let token = localStorage.getItem('cqu_edu_ACCESS_TOKEN') || '';
-              try { const parsed = JSON.parse(token); if (typeof parsed === 'string') token = parsed; } catch (_) {}
-              const options = {
-                method: ${JSONObject.quote(method)},
-                credentials: 'include',
-                headers: { Authorization: /^Bearer\s/i.test(token) ? token : 'Bearer ' + token }
+              if (location.origin !== 'https://my.cqu.edu.cn') return false;
+              const request = document.getElementById('app')?.__vue__?.${'$'}u?.interceptor;
+              if (typeof request !== 'function') return false;
+              const url = new URL(${JSONObject.quote(path)}, location.origin);
+              if (url.origin !== location.origin) return false;
+              const id = ${JSONObject.quote(requestId)};
+              const responses = window.__cquNativeResponses ||= {};
+              const finish = response => {
+                if (responses[id] === null) {
+                  let body = response?.data;
+                  if (url.pathname === '/authserver/simple-user' && body && typeof body === 'object') {
+                    const {code, name, deptName} = body;
+                    body = {code, name, deptName};
+                  }
+                  responses[id] = JSON.stringify({
+                    status: Number(response?.status) || 0,
+                    body: typeof body === 'string' ? body : JSON.stringify(body ?? null)
+                  });
+                }
               };
-              $bodyStatement
-              fetch(${JSONObject.quote(path)}, options)
-                .then(async response => {
-                  window.__cquNativeResponses[${JSONObject.quote(requestId)}] = JSON.stringify({
-                    status: response.status,
-                    body: await response.text()
-                  });
-                })
-                .catch(error => {
-                  window.__cquNativeResponses[${JSONObject.quote(requestId)}] = JSON.stringify({
-                    status: 0,
-                    body: JSON.stringify({ error: error && error.name ? error.name : 'FetchError' })
-                  });
-                });
-              return true;
+              responses[id] = null;
+              const data = $postData;
+              request({
+                url: url.pathname,
+                params: Object.fromEntries(url.searchParams),
+                method: ${JSONObject.quote(method)},
+                ...(data === undefined ? {} : {data, headers: {'Content-Type': 'application/json'}}),
+                timeout: 12000
+              }).then(finish, error => finish(error?.response));
+              return 'submitted';
             })();
         """.trimIndent()
-        evaluate(script)
-
+        check(evaluate(script) == "submitted") { "Official request client is unavailable" }
         repeat(150) {
+            check(navigation == startNavigation) { "Official workspace navigated during request" }
             delay(100)
             val result = evaluate(
                 "(() => { const r=window.__cquNativeResponses && window.__cquNativeResponses[${JSONObject.quote(requestId)}];" +
@@ -236,13 +283,18 @@ class CquWebClient(private val context: android.content.Context) {
             )
             if (result != null) {
                 val envelope = JSONObject(result)
-                return WebResponse(envelope.getInt("status"), envelope.getString("body"))
+                val status = envelope.getInt("status")
+                refreshDiagnostic { "api_end endpoint=${path.substringBefore('?')} status=$status" }
+                return WebResponse(status, envelope.getString("body"))
             }
         }
+        evaluate("delete window.__cquNativeResponses?.[${JSONObject.quote(requestId)}]")
+        refreshDiagnostic { "api_timeout endpoint=${path.substringBefore('?')}" }
         throw IllegalStateException("Official service request timed out")
     }
 
     fun logout() {
+        cancelAuthProbe()
         webView.evaluateJavascript("localStorage.clear(); sessionStorage.clear();", null)
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
@@ -252,6 +304,7 @@ class CquWebClient(private val context: android.content.Context) {
     }
 
     fun destroy() {
+        destroyed = true
         cancelAuthProbe()
         webView.stopLoading()
         webView.destroy()
