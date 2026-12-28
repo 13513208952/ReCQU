@@ -36,6 +36,7 @@ class CquResponseParserTest {
         )
 
         assertEquals(1, meetings.size)
+        assertEquals("测试校区 A101", meetings.single().location)
         assertEquals(DayOfWeek.TUESDAY, meetings.single().day)
         assertEquals("10:30", meetings.single().start.toString())
         assertEquals("12:10", meetings.single().end.toString())
@@ -63,6 +64,20 @@ class CquResponseParserTest {
         assertEquals(1, meetings.size)
         assertEquals("测试教师", meetings.single().teacher)
         assertEquals("08:30", meetings.single().start.toString())
+    }
+
+    @Test
+    fun usesOfficialRoomCodeInsteadOfLabAliasWhenAvailable() {
+        val raw = """{"classTimetableVOList":[
+          {"weekDay":"1","periodFormat":"1-2","position":" DS9999 ","roomName":"实验室别名"},
+          {"weekDay":"2","periodFormat":"1-2","position":" ","roomName":"实验室别名"},
+          {"weekDay":"3","periodFormat":"1-2","position":null}
+        ]}"""
+
+        assertEquals(
+            listOf("DS9999", "实验室别名", "地点待定"),
+            CquResponseParser.meetings(raw).map { it.location },
+        )
     }
 
     @Test

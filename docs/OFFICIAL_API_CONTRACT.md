@@ -25,6 +25,8 @@
 
 必要字段包括：`courseCode`、`courseName`、`classNbr`、`classTimetableInstrVOList[].instructorName`、`weekDay`、`periodFormat`、`teachingWeekFormat`、`roomBuildingCampusName`、`roomName`。
 
+地点有正式教室编号时优先使用 `position`，没有时保留 `roomName`；`roomBuildingCampusName` 仍用于补充校区或楼栋信息。
+
 ## 成绩与排名
 
 - `GET /api/sam/score/student/score`

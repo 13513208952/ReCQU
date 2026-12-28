@@ -74,7 +74,7 @@ internal object CquResponseParser {
                         teacher = formatInstructor(teacher),
                         location = listOfNotNull(
                             item.optCleanString("roomBuildingCampusName"),
-                            item.optCleanString("roomName"),
+                            item.optCleanString("position") ?: item.optCleanString("roomName"),
                         ).distinct().joinToString(" ").ifBlank { "地点待定" },
                         day = DayOfWeek.of(day),
                         start = parseTime(item.optString("startTime"))

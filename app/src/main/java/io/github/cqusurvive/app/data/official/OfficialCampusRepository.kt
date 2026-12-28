@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
+import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 
 class OfficialCampusRepository(
     private val client: CquWebClient,
@@ -57,7 +59,24 @@ class OfficialCampusRepository(
         return TimetableSnapshot(
             profile = user.profile,
             term = term,
-            meetings = meetings,
+            meetings = if (user.profile.department == UcSupplement.COLLEGE &&
+                UcSupplement.appliesTo(term.name, java.time.LocalDate.now())
+            ) {
+                val group = try {
+                    val record = JSONObject(client.fetch(UcSupplement.RECORD).requireSuccess())
+                    UcSupplement.classCode(
+                        record.optString("deptName"),
+                        record.optString("grade"),
+                        record.optString("className"),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    refreshDiagnostic { "supplement_record_unavailable error=${error.javaClass.simpleName}" }
+                    null
+                }
+                if (group == null) meetings else UcSupplement.merge(meetings, group)
+            } else meetings,
             updatedAtEpochMillis = System.currentTimeMillis(),
         )
     }

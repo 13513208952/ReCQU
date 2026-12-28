@@ -254,6 +254,9 @@ class CquWebClient(private val context: android.content.Context, private val sco
                   if (url.pathname === '/authserver/simple-user' && body && typeof body === 'object') {
                     const {code, name, deptName} = body;
                     body = {code, name, deptName};
+                  } else if (url.pathname === '${UcSupplement.RECORD}') {
+                    const {deptName, grade, className} = body?.data ?? {};
+                    body = {deptName, grade, className};
                   }
                   responses[id] = JSON.stringify({
                     status: Number(response?.status) || 0,
